@@ -175,9 +175,10 @@ class KnowledgeBase:
                 self.load_error = f"知识库目录不存在：{self.kb_dir}"
                 return
 
-            self.pdf_files = [
-                p for p in sorted(self.kb_dir.rglob("*.pdf")) if should_index_pdf(p)
-            ]
+            self.pdf_files = sorted(
+                [p for p in self.kb_dir.rglob("*.pdf") if should_index_pdf(p)],
+                key=pdf_load_priority,
+            )
             markdown_dirs = [
                 self.kb_dir / "knowledge_curated",
                 ROOT / "kb_expansion" / "knowledge_curated",
@@ -187,6 +188,7 @@ class KnowledgeBase:
                 if markdown_dir.exists():
                     self.markdown_files.extend(sorted(markdown_dir.glob("*.md")))
             next_id = 1
+            core_pdf_seen = False
             for pdf_path in self.pdf_files:
                 for page_num, text in extract_pdf_pages(pdf_path):
                     for block in split_page_text(text):
@@ -204,6 +206,14 @@ class KnowledgeBase:
                         )
                         self.chunks.append(chunk)
                         next_id += 1
+                if is_core_faq_pdf(pdf_path):
+                    core_pdf_seen = True
+                elif core_pdf_seen and not self.is_loaded:
+                    self.doc_freq = Counter()
+                    for chunk in self.chunks:
+                        self.doc_freq.update(chunk.tokens.keys())
+                    self.suggested_questions = build_suggested_questions(self)
+                    self.is_loaded = True
 
             for markdown_path in self.markdown_files:
                 source = readable_source(markdown_path)
@@ -221,6 +231,7 @@ class KnowledgeBase:
                     self.chunks.append(chunk)
                     next_id += 1
 
+            self.doc_freq = Counter()
             for chunk in self.chunks:
                 self.doc_freq.update(chunk.tokens.keys())
             self.is_loaded = True
@@ -303,6 +314,19 @@ def should_index_pdf(pdf_path: Path) -> bool:
         "知识库资料集.pdf",
     }
     return pdf_path.name not in excluded_names
+
+
+def is_core_faq_pdf(pdf_path: Path) -> bool:
+    return "气象FQA集" in pdf_path.parts
+
+
+def pdf_load_priority(pdf_path: Path) -> tuple[int, int, str]:
+    priority = 0 if is_core_faq_pdf(pdf_path) else 1
+    try:
+        size = pdf_path.stat().st_size
+    except OSError:
+        size = 0
+    return (priority, size, pdf_path.name)
 
 
 def extract_markdown_sections(markdown_path: Path) -> list[tuple[int, str]]:
