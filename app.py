@@ -10,6 +10,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 from collections import Counter
 from dataclasses import dataclass
@@ -153,64 +154,78 @@ class KnowledgeBase:
         self.suggested_questions: list[str] = []
         self.loaded_at = 0.0
         self.load_error = ""
+        self.is_loading = False
+        self.is_loaded = False
 
     def load(self) -> None:
+        self.is_loading = True
+        self.is_loaded = False
+        self.load_error = ""
         self.loaded_at = time.time()
-        if PdfReader is None:
-            self.load_error = f"pypdf 不可用：{PDF_IMPORT_ERROR}"
-            return
-        if not self.kb_dir.exists():
-            self.load_error = f"知识库目录不存在：{self.kb_dir}"
-            return
-
-        self.pdf_files = [
-            p for p in sorted(self.kb_dir.rglob("*.pdf")) if should_index_pdf(p)
-        ]
-        markdown_dirs = [
-            self.kb_dir / "knowledge_curated",
-            ROOT / "kb_expansion" / "knowledge_curated",
-        ]
+        self.chunks = []
+        self.pdf_files = []
         self.markdown_files = []
-        for markdown_dir in markdown_dirs:
-            if markdown_dir.exists():
-                self.markdown_files.extend(sorted(markdown_dir.glob("*.md")))
-        next_id = 1
-        for pdf_path in self.pdf_files:
-            for page_num, text in extract_pdf_pages(pdf_path):
-                for block in split_page_text(text):
+        self.doc_freq = Counter()
+        self.suggested_questions = []
+        try:
+            if PdfReader is None:
+                self.load_error = f"pypdf 不可用：{PDF_IMPORT_ERROR}"
+                return
+            if not self.kb_dir.exists():
+                self.load_error = f"知识库目录不存在：{self.kb_dir}"
+                return
+
+            self.pdf_files = [
+                p for p in sorted(self.kb_dir.rglob("*.pdf")) if should_index_pdf(p)
+            ]
+            markdown_dirs = [
+                self.kb_dir / "knowledge_curated",
+                ROOT / "kb_expansion" / "knowledge_curated",
+            ]
+            self.markdown_files = []
+            for markdown_dir in markdown_dirs:
+                if markdown_dir.exists():
+                    self.markdown_files.extend(sorted(markdown_dir.glob("*.md")))
+            next_id = 1
+            for pdf_path in self.pdf_files:
+                for page_num, text in extract_pdf_pages(pdf_path):
+                    for block in split_page_text(text):
+                        tokens = Counter(tokenize(block))
+                        if len(block) < 80 or len(tokens) < 6:
+                            continue
+                        if looks_like_noise(block):
+                            continue
+                        chunk = Chunk(
+                            id=next_id,
+                            source=pdf_path.name,
+                            page=page_num,
+                            text=block,
+                            tokens=tokens,
+                        )
+                        self.chunks.append(chunk)
+                        next_id += 1
+
+            for markdown_path in self.markdown_files:
+                source = readable_source(markdown_path)
+                for section_num, block in extract_markdown_sections(markdown_path):
                     tokens = Counter(tokenize(block))
                     if len(block) < 80 or len(tokens) < 6:
                         continue
-                    if looks_like_noise(block):
-                        continue
                     chunk = Chunk(
                         id=next_id,
-                        source=pdf_path.name,
-                        page=page_num,
+                        source=source,
+                        page=section_num,
                         text=block,
                         tokens=tokens,
                     )
                     self.chunks.append(chunk)
                     next_id += 1
 
-        for markdown_path in self.markdown_files:
-            source = readable_source(markdown_path)
-            for section_num, block in extract_markdown_sections(markdown_path):
-                tokens = Counter(tokenize(block))
-                if len(block) < 80 or len(tokens) < 6:
-                    continue
-                chunk = Chunk(
-                    id=next_id,
-                    source=source,
-                    page=section_num,
-                    text=block,
-                    tokens=tokens,
-                )
-                self.chunks.append(chunk)
-                next_id += 1
-
-        for chunk in self.chunks:
-            self.doc_freq.update(chunk.tokens.keys())
+            for chunk in self.chunks:
+                self.doc_freq.update(chunk.tokens.keys())
+            self.is_loaded = True
+        finally:
+            self.is_loading = False
 
     def status(self) -> dict[str, Any]:
         return {
@@ -220,6 +235,8 @@ class KnowledgeBase:
             "chunk_count": len(self.chunks),
             "loaded_at": self.loaded_at,
             "load_error": self.load_error,
+            "is_loading": self.is_loading,
+            "is_loaded": self.is_loaded,
             "sources": [p.name for p in self.pdf_files]
             + [readable_source(p) for p in self.markdown_files],
         }
@@ -964,8 +981,25 @@ def is_known_out_of_scope(question: str, matches: list[dict[str, Any]]) -> bool:
 
 
 KB = KnowledgeBase(Path(os.environ.get("WEATHER_AGENT_KB_DIR", DEFAULT_KB_DIR)))
-KB.load()
-KB.suggested_questions = build_suggested_questions(KB)
+
+
+def load_knowledge_base() -> None:
+    KB.load()
+    if KB.is_loaded:
+        KB.suggested_questions = build_suggested_questions(KB)
+        print(
+            f"知识库加载完成: PDF {len(KB.pdf_files)} 个, 知识块 {len(KB.chunks)} 个",
+            flush=True,
+        )
+    elif KB.load_error:
+        print(f"知识库加载警告: {KB.load_error}", flush=True)
+
+
+def start_knowledge_base_load() -> None:
+    if KB.is_loading or KB.is_loaded:
+        return
+    thread = threading.Thread(target=load_knowledge_base, name="kb-loader", daemon=True)
+    thread.start()
 
 
 class AppHandler(BaseHTTPRequestHandler):
@@ -992,6 +1026,23 @@ class AppHandler(BaseHTTPRequestHandler):
             question = str(payload.get("question", "")).strip()
             if not question:
                 raise ValueError("问题不能为空")
+            if not KB.is_loaded:
+                self.send_json(
+                    {
+                        "question": question,
+                        "answer": {
+                            "conclusion": "知识库正在加载，请稍后再试。",
+                            "explanation": "",
+                            "impact": "",
+                            "suggestion": "",
+                            "response": "知识库正在加载，请稍后再试。",
+                        },
+                        "references": [],
+                        "confidence": "不足",
+                        "category": "loading",
+                    }
+                )
+                return
             self.send_json(answer_question(KB, question))
         except Exception as exc:
             self.send_json({"error": str(exc)}, status=400)
@@ -1018,7 +1069,7 @@ class AppHandler(BaseHTTPRequestHandler):
 
 def render_index() -> str:
     status = KB.status()
-    questions_json = json.dumps(KB.suggested_questions, ensure_ascii=False)
+    questions_json = json.dumps(KB.suggested_questions or SAMPLE_QUESTIONS, ensure_ascii=False)
     model_status = get_model_status_text()
     return f"""<!doctype html>
 <html lang="zh-CN">
@@ -1543,13 +1594,10 @@ def render_index() -> str:
 def main() -> None:
     port = int(os.environ.get("PORT", "8000"))
     host = os.environ.get("HOST", "127.0.0.1")
+    start_knowledge_base_load()
     print(f"知识库目录: {KB.kb_dir}")
-    print(f"PDF 数量: {len(KB.pdf_files)}")
-    print(f"知识块数量: {len(KB.chunks)}")
-    if KB.load_error:
-        print(f"知识库加载警告: {KB.load_error}")
     server = ThreadingHTTPServer((host, port), AppHandler)
-    print(f"气象预报解读助手已启动: http://{host}:{port}")
+    print(f"气象信息解读助手已启动: http://{host}:{port}", flush=True)
     server.serve_forever()
 
 

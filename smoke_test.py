@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Smoke tests for the local weather forecast explanation assistant."""
 
-from app import KB, answer_question
+from app import KB, answer_question, build_suggested_questions
 
 
 def assert_true(condition: bool, message: str) -> None:
@@ -10,6 +10,9 @@ def assert_true(condition: bool, message: str) -> None:
 
 
 def main() -> None:
+    if not KB.is_loaded:
+        KB.load()
+        KB.suggested_questions = build_suggested_questions(KB)
     status = KB.status()
     print("status:", status)
     assert_true(status["pdf_count"] >= 22, "should load the updated PDF knowledge base")
